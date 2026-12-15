@@ -1,0 +1,77 @@
+name: Cleanup render content
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  cleanup:
+    name: Delete content older than 24 hours
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Delete old artifacts and package releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from datetime import datetime, timedelta, timezone
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+
+          def gh(*args):
+              return subprocess.run(["gh", *args], capture_output=True,
+                                    text=True)
+
+          def parse(ts):
+              return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+          # Artifacts older than 24 hours
+          page = 1
+          deleted_artifacts = 0
+          while True:
+              r = gh("api", f"repos/{repo}/actions/artifacts"
+                     f"?per_page=100&page={page}")
+              if r.returncode != 0:
+                  print("artifact list failed", r.stderr[:500])
+                  break
+              data = json.loads(r.stdout or "{}")
+              artifacts = data.get("artifacts", [])
+              if not artifacts:
+                  break
+              for a in artifacts:
+                  if parse(a["created_at"]) < cutoff:
+                      d = gh("api", "-X", "DELETE",
+                             f"repos/{repo}/actions/artifacts/{a['id']}")
+                      print("artifact", a["id"], a["name"],
+                            "delete", d.returncode)
+                      deleted_artifacts += d.returncode == 0
+              if len(artifacts) < 100:
+                  break
+              page += 1
+
+          # Package releases (and their tags) older than 24 hours
+          r = gh("api", f"repos/{repo}/releases?per_page=100")
+          deleted_releases = 0
+          if r.returncode == 0:
+              for rel in json.loads(r.stdout or "[]"):
+                  created = rel.get("created_at") or rel.get("published_at")
+                  if created and parse(created) < cutoff:
+                      d = gh("release", "delete", rel["tag_name"],
+                             "--repo", repo, "--yes", "--cleanup-tag")
+                      print("release", rel["tag_name"],
+                            "delete", d.returncode, d.stderr[:300])
+                      deleted_releases += d.returncode == 0
+          else:
+              print("release list failed", r.stderr[:500])
+
+          print(f"deleted artifacts={deleted_artifacts} "
+                f"releases={deleted_releases} cutoff={cutoff.isoformat()}")
+          PY
