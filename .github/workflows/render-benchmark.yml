@@ -1,0 +1,45 @@
+name: Render benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Encode segment ${{ matrix.segment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        segment: [1, 2, 3, 4]
+    steps:
+      - name: Show runner and ffmpeg
+        run: |
+          nproc
+          free -h
+          ffmpeg -version | head -1
+
+      - name: Benchmark 60s 1080p24 encode
+        run: |
+          start=$(date +%s)
+          ffmpeg -y -v error \
+            -f lavfi -i "testsrc2=size=1920x1080:rate=24:duration=60" \
+            -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=60" \
+            -vf "noise=alls=3:allf=t,format=yuv420p" \
+            -c:v libx264 -preset superfast -crf 29 \
+            -c:a aac -b:a 192k -shortest \
+            "benchmark-${{ matrix.segment }}.mp4"
+          end=$(date +%s)
+          ls -lh "benchmark-${{ matrix.segment }}.mp4"
+          echo "Segment ${{ matrix.segment }} encode seconds: $((end-start))" >> "$GITHUB_STEP_SUMMARY"
+          ffprobe -v error -show_entries format=duration,size -of default=noprint_wrappers=1 "benchmark-${{ matrix.segment }}.mp4"
+
+      - name: Upload benchmark artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-${{ matrix.segment }}
+          path: benchmark-${{ matrix.segment }}.mp4
+          retention-days: 1
