@@ -28,6 +28,7 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       tracks: ${{ steps.plan.outputs.tracks }}
+      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - name: Download package
         env:
@@ -53,6 +54,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"matrix={json.dumps(matrix)}\n")
               f.write(f"tracks={tracks}\n")
+              f.write(f"shards={shards}\n")
           print("tracks", tracks, "shards", shards)
           PY
 
@@ -94,9 +96,9 @@ jobs:
       - name: Render loops and spectrums for this shard
         env:
           RAIN_DIR: /tmp/rain
+          SHARD_COUNT: ${{ needs.prepare.outputs.shards }}
         run: |
-          shard_count=$(python3 -c "import json;print(len(json.loads('${{ needs.prepare.outputs.matrix }}')['shard']))")
-          python3 scripts/shard_loops.py pkg "${{ matrix.shard }}" "$shard_count" shard-out
+          python3 scripts/shard_loops.py pkg "${{ matrix.shard }}" "$SHARD_COUNT" shard-out
           ls -lh shard-out
 
       - name: Upload shard artifact
