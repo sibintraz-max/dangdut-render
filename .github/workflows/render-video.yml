@@ -1,0 +1,157 @@
+name: Render video
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_tag:
+        description: Release tag holding package.tar.gz
+        required: true
+        type: string
+      shards:
+        description: Parallel loop-render shards
+        required: false
+        default: "5"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-video-${{ inputs.package_tag }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tracks: ${{ steps.plan.outputs.tracks }}
+    steps:
+      - name: Download package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.package_tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern package.tar.gz --output package.tar.gz
+          mkdir -p pkg
+          tar -xzf package.tar.gz -C pkg
+          ls pkg
+
+      - name: Plan shards
+        id: plan
+        run: |
+          python3 - <<'PY'
+          import json, os
+          playlist = json.load(open("pkg/video/playlist.json"))
+          tracks = len(playlist["tracks"])
+          want = int("${{ inputs.shards }}")
+          shards = max(1, min(want, tracks))
+          matrix = {"shard": list(range(shards))}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={json.dumps(matrix)}\n")
+              f.write(f"tracks={tracks}\n")
+          print("tracks", tracks, "shards", shards)
+          PY
+
+  shard:
+    name: Loops shard ${{ matrix.shard }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg and Python imaging
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-numpy python3-pil fonts-dejavu-core
+
+      - name: Download package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.package_tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern package.tar.gz --output package.tar.gz
+          mkdir -p pkg
+          tar -xzf package.tar.gz -C pkg
+
+      - name: Prepare rain layers
+        run: |
+          mkdir -p /tmp/rain
+          python3 scripts/prep_rain.py \
+            assets/rain-src/pexels-36344044.mp4 \
+            assets/rain-src/pexels-15161525.mp4 \
+            /tmp/rain
+          ls -lh /tmp/rain
+
+      - name: Render loops and spectrums for this shard
+        env:
+          RAIN_DIR: /tmp/rain
+        run: |
+          shard_count=$(python3 -c "import json;print(len(json.loads('${{ needs.prepare.outputs.matrix }}')['shard']))")
+          python3 scripts/shard_loops.py pkg "${{ matrix.shard }}" "$shard_count" shard-out
+          ls -lh shard-out
+
+      - name: Upload shard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: shard-out/
+          retention-days: 1
+
+  assemble:
+    name: Assemble final video
+    needs: [prepare, shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg and Python imaging
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-numpy python3-pil fonts-dejavu-core
+
+      - name: Download package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.package_tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern package.tar.gz --output package.tar.gz
+          mkdir -p pkg
+          tar -xzf package.tar.gz -C pkg
+
+      - name: Download shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: shard-out
+          merge-multiple: true
+
+      - name: Assemble
+        run: |
+          mkdir -p loops pkg/video/work/spectrum
+          cp shard-out/loop-*.mp4 loops/
+          cp shard-out/spec-*.mov pkg/video/work/spectrum/
+          ls loops | wc -l
+          ls pkg/video/work/spectrum | wc -l
+          python3 scripts/make_video.py pkg/video loops
+          ls -lh pkg/video/*.mp4
+
+      - name: Upload final video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-video
+          path: |
+            pkg/video/video-*.mp4
+            pkg/video/work/frame-*.jpg
+            pkg/video/playlist.json
+          retention-days: 1
